@@ -22,6 +22,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <vector>
+#include <unordered_set>
 #include <cmath>
 #include <iostream>
 #include <fstream>
@@ -64,6 +65,7 @@ int g_ggml_sycl_disable_dnn = 0;
 int g_ggml_sycl_prioritize_dmmv = 0;
 int g_ggml_sycl_use_async_mem_op = 0;
 int g_ggml_sycl_enable_flash_attention = 1;
+int g_ggml_sycl_force_f16_gemv = 0;  // Force single-batch MUL_MAT through FP16 GEMM (XMX) path
 
 
 static ggml_sycl_device_info ggml_sycl_init() {
@@ -217,6 +219,7 @@ static void ggml_check_sycl() try {
         g_ggml_sycl_disable_graph = get_sycl_env("GGML_SYCL_DISABLE_GRAPH", 1);
         g_ggml_sycl_disable_dnn = get_sycl_env("GGML_SYCL_DISABLE_DNN", 0);
         g_ggml_sycl_prioritize_dmmv = get_sycl_env("GGML_SYCL_PRIORITIZE_DMMV", 0);
+        g_ggml_sycl_force_f16_gemv = get_sycl_env("GGML_SYCL_FORCE_F16_GEMV", 0);
 
 #ifdef SYCL_FLASH_ATTN
         g_ggml_sycl_enable_flash_attention = get_sycl_env("GGML_SYCL_ENABLE_FLASH_ATTN", 1);
@@ -262,6 +265,7 @@ static void ggml_check_sycl() try {
         GGML_LOG_INFO("  GGML_SYCL_DISABLE_DNN: DNN disabled by compile flag\n");
 #endif
         GGML_LOG_INFO("  GGML_SYCL_PRIORITIZE_DMMV: %d\n", g_ggml_sycl_prioritize_dmmv);
+        GGML_LOG_INFO("  GGML_SYCL_FORCE_F16_GEMV: %d\n", g_ggml_sycl_force_f16_gemv);
 
 #ifdef SYCL_FLASH_ATTN
         GGML_LOG_INFO("  GGML_SYCL_ENABLE_FLASH_ATTN: %d\n", g_ggml_sycl_enable_flash_attention);
@@ -3261,7 +3265,11 @@ enum class mul_mat_algo {
 };
 
 inline bool ggml_sycl_supports_mmq(enum ggml_type type) {
-    // TODO: accuracy issues in MMQ
+    // TODO: accuracy issues in MMQ — confirmed crash (UR_RESULT_ERROR_DEVICE_LOST)
+    // with proper tile sizes (64x128) on Arc A770. The kernel logic has bugs.
+    // The tiny XMX tile sizes (4x32) were a workaround that avoided the crash
+    // but made MMQ path useless for performance.
+    // For now, MMQ is disabled and the generic dequantize+GEMM path is used.
     GGML_UNUSED(type);
     return false;
 }
@@ -3531,7 +3539,8 @@ static bool should_reorder_tensor(ggml_backend_sycl_context& ctx, const ggml_ten
     return !g_ggml_sycl_disable_optimize && //allow optimize, controlled by $GGML_SYCL_DISABLE_OPT
             ctx.opt_feature.reorder &&      //allow this device due to good perf, skip the devices with bad perf.
             dst->op == GGML_OP_MUL_MAT &&   //limit to some supported cases of Q4_0, to do for more cases.
-            dst->src[1]->ne[1]==1 && dst->src[1]->ne[2]==1 && dst->src[1]->ne[3]==1;
+            dst->src[1]->ne[1]==1 && dst->src[1]->ne[2]==1 && dst->src[1]->ne[3]==1 &&
+            !g_ggml_sycl_use_async_mem_op; //skip reorder when SYCL graphs are active (async_malloc in graphs causes hang)
 }
 
 static void opt_for_reorder(ggml_backend_sycl_context * ctx, const ggml_tensor * src0, const ggml_tensor * /* src1 */,
@@ -3620,6 +3629,15 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
     // Dispatch becomes obscure with the reorder, MMVQ when the reorder optimization
     // is enabled takes precedence over DMMV, the current if-else implementation
     // requires disabling DMMV if both conditions are met
+    // When FORCE_F16_GEMV is enabled and src1 is single-batch (token generation),
+    // bypass the dp4a MMVQ path and route through the FP16 GEMM path which uses XMX.
+    // This dequantizes weights to FP16 and uses oneDNN/MKL GEMM that dispatches DPAS.
+    if (g_ggml_sycl_force_f16_gemv && use_mul_mat_vec_q && src1->ne[1] == 1 && !split) {
+        // Force the GEMM path by clearing the MMVQ/DMMV flags
+        use_mul_mat_vec_q = false;
+        use_dequantize_mul_mat_vec = false;
+    }
+
     if (!g_ggml_sycl_prioritize_dmmv && ((should_reorder_tensor(ctx, dst) &&
                                           ggml_sycl_supports_reorder_mmvq(src0->type)))) {
         use_dequantize_mul_mat_vec = use_dequantize_mul_mat_vec && !use_mul_mat_vec_q;
@@ -4019,7 +4037,12 @@ static bool ggml_sycl_compute_forward(ggml_backend_sycl_context & ctx, struct gg
             ggml_sycl_acc(ctx, dst);
             break;
         case GGML_OP_MUL:
-            ggml_sycl_mul(ctx, dst);
+            if (ggml_sycl_try_fused_rms_norm_mul(ctx, dst)) {
+                break;
+            }
+            if (!ggml_sycl_try_fused_silu_mul(ctx, dst)) {
+                ggml_sycl_mul(ctx, dst);
+            }
             break;
         case GGML_OP_LOG:
             ggml_sycl_log(ctx, dst);
@@ -4406,8 +4429,102 @@ catch (sycl::exception const &exc) {
 static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * sycl_ctx, ggml_cgraph * cgraph) {
     ggml_sycl_set_main_device(sycl_ctx->device);
 
+    // Op timing instrumentation (controlled by GGML_SYCL_OP_TIMING env var)
+    static int call_count = 0;
+    static bool timing_enabled = (getenv("GGML_SYCL_OP_TIMING") != nullptr);
+    struct op_stat { const char* name; int count; double total_ms; };
+    op_stat stats[GGML_OP_COUNT] = {};
+    auto t_loop_start = std::chrono::high_resolution_clock::now();
+
+    // Identify SiLU nodes that can be fused into a subsequent MUL.
+    // This saves one kernel launch per FFN block.
+    std::unordered_set<const ggml_tensor *> skip_nodes;
+    skip_nodes.reserve(cgraph->n_nodes / 4);
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        ggml_tensor * node = cgraph->nodes[i];
+        if (node->op != GGML_OP_UNARY || ggml_get_unary_op(node) != GGML_UNARY_OP_SILU) {
+            continue;
+        }
+
+        // Find the first MUL consumer
+        ggml_tensor * mul_consumer = nullptr;
+        for (int j = i + 1; j < cgraph->n_nodes; ++j) {
+            ggml_tensor * consumer = cgraph->nodes[j];
+            if (consumer->op == GGML_OP_MUL &&
+                (consumer->src[0] == node || consumer->src[1] == node)) {
+                mul_consumer = consumer;
+                break;
+            }
+        }
+        if (mul_consumer == nullptr) {
+            continue;
+        }
+
+        // Make sure the SiLU output has no other consumers in the graph
+        bool only_consumer = true;
+        for (int j = i + 1; j < cgraph->n_nodes; ++j) {
+            ggml_tensor * consumer = cgraph->nodes[j];
+            if (consumer == mul_consumer) continue;
+            for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                if (consumer->src[s] == node) {
+                    only_consumer = false;
+                    break;
+                }
+            }
+            if (!only_consumer) break;
+        }
+
+        if (only_consumer) {
+            skip_nodes.insert(node);
+        }
+    }
+
+    // Identify RMS_NORM nodes that can be fused into a subsequent MUL.
+    // This saves one kernel launch per attention/FFN block.
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        ggml_tensor * node = cgraph->nodes[i];
+        if (node->op != GGML_OP_RMS_NORM) {
+            continue;
+        }
+
+        // Find the first MUL consumer
+        ggml_tensor * mul_consumer = nullptr;
+        for (int j = i + 1; j < cgraph->n_nodes; ++j) {
+            ggml_tensor * consumer = cgraph->nodes[j];
+            if (consumer->op == GGML_OP_MUL &&
+                (consumer->src[0] == node || consumer->src[1] == node)) {
+                mul_consumer = consumer;
+                break;
+            }
+        }
+        if (mul_consumer == nullptr) {
+            continue;
+        }
+
+        // Make sure the RMS_NORM output has no other consumers in the graph
+        bool only_consumer = true;
+        for (int j = i + 1; j < cgraph->n_nodes; ++j) {
+            ggml_tensor * consumer = cgraph->nodes[j];
+            if (consumer == mul_consumer) continue;
+            for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                if (consumer->src[s] == node) {
+                    only_consumer = false;
+                    break;
+                }
+            }
+            if (!only_consumer) break;
+        }
+
+        if (only_consumer) {
+            skip_nodes.insert(node);
+        }
+    }
+
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_tensor * node = cgraph->nodes[i];
+        if (skip_nodes.count(node)) {
+            continue;
+        }
         if (ggml_is_empty(node) || node->op == GGML_OP_RESHAPE || node->op == GGML_OP_TRANSPOSE || node->op == GGML_OP_VIEW || node->op == GGML_OP_PERMUTE || node->op == GGML_OP_NONE) {
             continue;
         }
@@ -4422,11 +4539,40 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             }
         }
 #endif
+        auto t_op_start = std::chrono::high_resolution_clock::now();
+
         bool ok = ggml_sycl_compute_forward(*sycl_ctx, node);
         if (!ok) {
             GGML_LOG_ERROR("%s: error: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
         }
         GGML_ASSERT(ok);
+
+        if (timing_enabled) {
+            sycl_ctx->stream()->wait();
+            auto t_op_end = std::chrono::high_resolution_clock::now();
+            double op_ms = std::chrono::duration<double, std::milli>(t_op_end - t_op_start).count();
+            int op_idx = (int)node->op;
+            if (op_idx >= 0 && op_idx < GGML_OP_COUNT) {
+                stats[op_idx].name = ggml_op_name(node->op);
+                stats[op_idx].count++;
+                stats[op_idx].total_ms += op_ms;
+            }
+        }
+    }
+
+    if (timing_enabled) {
+        auto t_loop_end = std::chrono::high_resolution_clock::now();
+        double loop_ms = std::chrono::duration<double, std::milli>(t_loop_end - t_loop_start).count();
+        call_count++;
+        if (call_count <= 5 || call_count % 100 == 0) {
+            fprintf(stderr, "[OP-TIMING] call=%d nodes=%d loop=%.2fms", call_count, cgraph->n_nodes, loop_ms);
+            for (int j = 0; j < GGML_OP_COUNT; j++) {
+                if (stats[j].count > 0) {
+                    fprintf(stderr, " %s:%d/%.2fms", stats[j].name, stats[j].count, stats[j].total_ms);
+                }
+            }
+            fprintf(stderr, "\n");
+        }
     }
 }
 
@@ -4443,11 +4589,6 @@ static bool check_graph_compatibility(ggml_cgraph * cgraph) {
         switch (node_op) {
             default:
                 break;
-            case GGML_OP_CONCAT:
-                // ggml_sycl_op_concat() does a blocking host wait after memcpy operations,
-                // but wait() can't be called on the events returned by a queue recording
-                // to a graph.
-                [[fallthrough]];
             case GGML_OP_MUL_MAT_ID:
                 // ggml_sycl_mul_mat_id() does a blocking host wait on the sycl queue after
                 // submitting a memcpy operation, but wait() can't be called on a queue that
